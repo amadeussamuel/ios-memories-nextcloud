@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override for this build (default: project version)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -14,7 +20,7 @@ concurrency:
 
 jobs:
   unit-tests:
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +48,102 @@ jobs:
             -destination "id=$SIMULATOR_UDID" \
             -test-timeouts-enabled YES \
             -default-test-execution-time-allowance 30 \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY=- \
-            DEVELOPMENT_TEAM= \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
             test
+
+      - name: Build unsigned iPhone and iPad IPA
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -o pipefail
+          BUILD_NUMBER="$((10#${GITHUB_RUN_NUMBER} + 1000000))"
+          VERSION="$VERSION_INPUT"
+          if [ -z "$VERSION" ]; then
+            VERSION=$(sed -nE 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"([0-9]+(\.[0-9]+)*)".*/\1/p' MemoriesIOS/project.yml | head -1)
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo 'Version must contain numbers and dots only, e.g. 1.0.0.' >&2
+            exit 1
+          fi
+          echo "Building version $VERSION (build $BUILD_NUMBER), unsigned"
+          xcodebuild \
+            -project MemoriesIOS/MemoriesIOS.xcodeproj \
+            -scheme MemoriesIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/MemoriesBuild" \
+            -resultBundlePath "$RUNNER_TEMP/MemoriesBuild/result.xcresult" \
+            -allowProvisioningUpdates NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            EXPANDED_CODE_SIGN_IDENTITY= \
+            CODE_SIGN_CONTEXT_CLASS=XCPhoneScopeApplicationContext \
+            ARCHS='arm64' \
+            ONLY_ACTIVE_ARCH=NO \
+            SWIFT_COMPILATION_MODE=wholemodule \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            PRODUCT_BUNDLE_IDENTIFIER=de.amadeussamuel.memories \
+            PRODUCT_NAME=Memories \
+            build | tee "$RUNNER_TEMP/memories-build.log"
+
+          APP="$RUNNER_TEMP/MemoriesBuild/Build/Products/Release-iphoneos/Memories.app"
+          test -x "$APP/Memories"
+          test -d "$APP/PlugIns/MemoriesWidget.appex"
+          test -x "$APP/PlugIns/MemoriesWidget.appex/MemoriesWidget"
+          for BUNDLE in "$APP" "$APP/PlugIns/MemoriesWidget.appex"; do
+            test ! -e "$BUNDLE/_CodeSignature"
+            /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$BUNDLE/Info.plist"
+            file "$BUNDLE/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$BUNDLE/Info.plist")"
+            lipo "$BUNDLE/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$BUNDLE/Info.plist")" \
+              -verify_arch arm64
+          done
+          python3 - "$RUNNER_TEMP/memories-build.log" <<'PY'
+          import pathlib
+          import sys
+
+          log = pathlib.Path(sys.argv[1]).read_text()
+          forbidden = [
+              'BUILD FAILED',
+              '** BUILD FAILED **',
+              'error:',
+              'No matching provisioning profiles found',
+              'requires a provisioning profile',
+          ]
+          if any(marker in log for marker in forbidden):
+              raise SystemExit('Build log contains a failure or a signing requirement.')
+          PY
+
+          STAGING=$(mktemp -d "$RUNNER_TEMP/packaging.XXXXXX")
+          trap 'rm -rf "$STAGING"' EXIT
+          mkdir "$STAGING/Payload"
+          cp -R "$APP" "$STAGING/Payload/"
+          ditto -c -k --sequesterRsrc --keepParent "$STAGING/Payload" \
+            "$RUNNER_TEMP/Memories-$VERSION-unsigned.ipa"
+          ditto -x -k "$RUNNER_TEMP/Memories-$VERSION-unsigned.ipa" "$STAGING/extracted"
+          test ! -e "$STAGING/extracted/Payload/Memories.app/_CodeSignature"
+          test ! -e "$STAGING/extracted/Payload/Memories.app/PlugIns/MemoriesWidget.appex/_CodeSignature"
+          /usr/libexec/PlistBuddy \
+            -c 'Print :CFBundleIdentifier' \
+            -c 'Print :CFBundleShortVersionString' \
+            -c 'Print :CFBundleVersion' \
+            -c 'Print :MinimumOSVersion' \
+            "$STAGING/extracted/Payload/Memories.app/Info.plist"
+          unzip -t "$RUNNER_TEMP/Memories-$VERSION-unsigned.ipa"
+          shasum -a 256 "$RUNNER_TEMP/Memories-$VERSION-unsigned.ipa"
+
+      - name: Upload unsigned IPA
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: memories-unsigned-ipa
+          path: ${{ runner.temp }}/Memories-*-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
